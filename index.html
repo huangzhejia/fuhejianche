@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>纯前端实时运动密度追踪 (Edge AI)</title>
+    
+    <!-- 引入 TensorFlow.js 核心及 CPU/WebGL 后端 -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.10.0/dist/tf.min.js"></script>
+    <!-- 引入 COCO-SSD 目标检测模型 -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+    <!-- 引入 Heatmap.js 用于绘制热图 -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/heatmap.js/2.0.0/heatmap.min.js"></script>
+
+    <style>
+        :root {
+            --bg-color: #0f172a;
+            --card-bg: #1e293b;
+            --accent: #3b82f6;
+            --success: #10b981;
+            --text-main: #f8fafc;
+            --text-muted: #94a3b8;
+            --border: #334155;
+        }
+
+        * { margin: 0; padding: 0; box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+
+        body {
+            background: var(--bg-color);
+            color: var(--text-main);
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            padding: 12px;
+            overflow: hidden;
+        }
+
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding-bottom: 10px;
+            border-bottom: 1px solid var(--border);
+            margin-bottom: 12px;
+            flex-shrink: 0;
+        }
+
+        .status-pill {
+            background: rgba(255, 165, 0, 0.2);
+            color: #fbbf24;
+            padding: 4px 10px;
+            border-radius: 20px;
+            font-size: 13px;
+            border: 1px solid #fbbf24;
+        }
+        .status-pill.ready { background: rgba(16, 185, 129, 0.2); color: var(--success); border-color: var(--success); }
+
+        .main-layout {
+            display: flex;
+            gap: 12px;
+            flex-grow: 1;
+            min-height: 0;
+        }
+
+        @media (max-width: 800px) {
+            .main-layout { flex-direction: column; overflow-y: auto; }
+        }
+
+        .vision-container {
+            flex: 1.5;
+            background: #000;
+            border-radius: 8px;
+            position: relative;
+            overflow: hidden;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            border: 1px solid var(--border);
+        }
+
+        /* 隐藏原始视频，我们只在 canvas 上画出画面和框，以节省资源 */
+        #videoElement { display: none; }
+        
+        #renderCanvas {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100%; height: 100%;
+            object-fit: contain;
+        }
+
+        #heatmapContainer {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100%; height: 100%;
+            pointer-events: none;
+            opacity: 0.6;
+            display: none;
+        }
+
+        .dashboard {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .metric-card {
+            background: var(--card-bg);
+            border: 1px solid var(--border);
+            padding: 16px;
+            border-radius: 8px;
+            text-align: center;
+        }
+        .metric-card p { font-size: 13px; color: var(--text-muted); margin-bottom: 4px; }
+        .metric-card h2 { font-size: 32px; font-weight: 700; color: var(--success); }
+
+        .controls {
+            background: var(--card-bg);
+            border: 1px solid var(--border);
+            padding: 16px;
+            border-radius: 8px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            flex-grow: 1;
+        }
+
+        button {
+            padding: 14px;
+            border-radius: 8px;
+            border: none;
+            font-size: 15px;
+            font-weight: bold;
+            cursor: pointer;
+            transition: 0.2s;
+        }
+        .btn-primary { background: var(--accent); color: white; }
+        .btn-primary:disabled { background: #1e3a8a; color: #64748b; cursor: not-allowed; }
+        .btn-danger { background: #ef4444; color: white; display: none; }
+        
+        .view-toggles { display: flex; gap: 8px; margin-top: auto; }
+        .view-toggles button { flex: 1; background: #334155; color: white; padding: 10px; font-size: 13px; }
+        .view-toggles button.active { background: var(--accent); }
+
+        .settings-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 13px;
+            color: var(--text-muted);
+            background: #0f172a;
+            padding: 8px;
+            border-radius: 6px;
+        }
+        .settings-row input { width: 50px; padding: 2px 4px; background: #1e293b; border: 1px solid #334155; color: white; text-align: center;}
+    </style>
+</head>
+<body>
+
+    <div class="header">
+        <h3>纯前端分析终端 (Edge AI)</h3>
+        <div id="modelStatus" class="status-pill">模型加载中 (需网络)...</div>
+    </div>
+
+    <div class="main-layout">
+        <!-- 视频与视觉渲染区 -->
+        <div class="vision-container">
+            <video id="videoElement" autoplay playsinline muted></video>
+            <canvas id="renderCanvas"></canvas>
+            <div id="heatmapContainer"></div>
+        </div>
+
+        <!-- 数据与控制面板 -->
+        <div class="dashboard">
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+                <div class="metric-card">
+                    <p>当前画面人数</p>
+                    <h2 id="personCount">0</h2>
+                </div>
+                <div class="metric-card">
+                    <p>宏观运动密度</p>
+                    <h2 id="densityVal" style="color: var(--accent);">0%</h2>
+                </div>
+            </div>
+
+            <div class="controls">
+                <div class="settings-row">
+                    <span>设定满班基准人数：</span>
+                    <input type="number" id="classSize" value="50">
+                </div>
+                
+                <p style="font-size: 12px; color: var(--text-muted); line-height: 1.5;">
+                    ⚠️ 本终端利用设备芯片进行本地计算。<br>
+                    为保证流畅度，采样帧率已被锁定在 2-3 fps。设备轻微发热属正常现象。
+                </p>
+
+                <button id="startBtn" class="btn-primary" disabled onclick="startAI()">加载中请稍候...</button>
+                <button id="stopBtn" class="btn-danger" onclick="stopAI()">停止运行并释放算力</button>
+
+                <div class="view-toggles">
+                    <button id="btnBbox" class="active" onclick="switchView('bbox')">目标追踪框</button>
+                    <button id="btnHeat" onclick="switchView('heat')">聚合热点图</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // DOM 元素
+        const video = document.getElementById('videoElement');
+        const canvas = document.getElementById('renderCanvas');
+        const ctx = canvas.getContext('2d');
+        const heatmapDom = document.getElementById('heatmapContainer');
+        const statusBadge = document.getElementById('modelStatus');
+        const startBtn = document.getElementById('startBtn');
+        const stopBtn = document.getElementById('stopBtn');
+
+        // 核心变量
+        let model = null;
+        let isRunning = false;
+        let stream = null;
+        let detectInterval = null;
+        
+        // 初始化 Heatmap.js
+        let heatmapInstance = h337.create({
+            container: heatmapDom,
+            radius: 40,
+            maxOpacity: 0.6,
+            blur: 0.8,
+            gradient: { '.4': 'blue', '.8': 'yellow', '1.0': 'red' }
+        });
+
+        // 1. 异步加载 COCO-SSD 模型
+        async function loadModel() {
+            try {
+                // 强制使用 webgl 后端加速
+                await tf.setBackend('webgl');
+                await tf.ready();
+                
+                model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+                statusBadge.textContent = "AI 模型已就绪";
+                statusBadge.classList.add('ready');
+                startBtn.disabled = false;
+                startBtn.textContent = "启动摄像头与监控";
+            } catch (e) {
+                statusBadge.textContent = "模型加载失败";
+                startBtn.textContent = "请检查网络或刷新";
+                console.error("TFJS Model Load Error:", e);
+            }
+        }
+
+        // 页面启动时加载模型
+        loadModel();
+
+        // 2. 启动摄像头与推理引擎
+        async function startAI() {
+            try {
+                // 获取后置摄像头，限制分辨率为 640x480 以降低设备算力负担
+                stream = await navigator.mediaDevices.getUserMedia({
+                    video: { 
+                        facingMode: "environment", 
+                        width: { ideal: 640 }, 
+                        height: { ideal: 480 } 
+                    }
+                });
+                video.srcObject = stream;
+                
+                // 等待视频元数据加载完毕，同步画板尺寸
+                video.onloadedmetadata = () => {
+                    video.play();
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                    
+                    isRunning = true;
+                    startBtn.style.display = 'none';
+                    stopBtn.style.display = 'block';
+                    
+                    // 每 400 毫秒执行一次检测 (约 2.5 FPS，平衡发热与精度)
+                    detectInterval = setInterval(detectFrame, 400);
+                };
+            } catch (err) {
+                alert("无法调用摄像头，请确保在浏览器设置中授予了权限，且处于 HTTPS 环境。\n详细报错：" + err.message);
+            }
+        }
+
+        // 3. 停止运行
+        function stopAI() {
+            isRunning = false;
+            clearInterval(detectInterval);
+            if (stream) {
+                stream.getTracks().forEach(track => track.stop());
+            }
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            startBtn.style.display = 'block';
+            stopBtn.style.display = 'none';
+        }
+
+        // 4. 核心推理与渲染逻辑
+        async function detectFrame() {
+            if (!isRunning || !model) return;
+
+            // 将当前视频帧喂给模型
+            const predictions = await model.detect(video);
+            
+            // 过滤出所有的 "人" (COCO模型能识别80种物体，我们只要人)，且置信度大于 50%
+            const people = predictions.filter(p => p.class === 'person' && p.score > 0.5);
+
+            // a. 绘制基础画面和追踪框
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            
+            let heatmapPoints = [];
+
+            people.forEach((person, index) => {
+                const [x, y, width, height] = person.bbox;
+                
+                // 画绿色的边框
+                ctx.strokeStyle = '#10b981';
+                ctx.lineWidth = 3;
+                ctx.strokeRect(x, y, width, height);
+                
+                // 绘制置信度标签
+                ctx.fillStyle = '#10b981';
+                ctx.fillRect(x, y - 20, 50, 20);
+                ctx.fillStyle = 'white';
+                ctx.font = '12px Arial';
+                ctx.fillText(`P:${Math.round(person.score * 100)}%`, x + 4, y - 6);
+
+                // 提取人体脚部中心点作为热图坐标 (近似)
+                heatmapPoints.push({
+                    x: Math.floor(x + width / 2),
+                    y: Math.floor(y + height),
+                    value: 1
+                });
+            });
+
+            // b. 更新数据面板
+            const currentCount = people.length;
+            const classSize = parseInt(document.getElementById('classSize').value) || 50;
+            const density = Math.min(100, Math.round((currentCount / classSize) * 100));
+
+            document.getElementById('personCount').textContent = currentCount;
+            document.getElementById('densityVal').textContent = density + "%";
+
+            // c. 更新聚合热力图
+            if (heatmapPoints.length > 0) {
+                heatmapInstance.addData(heatmapPoints);
+            }
+        }
+
+        // 视图切换逻辑
+        function switchView(mode) {
+            document.getElementById('btnBbox').classList.remove('active');
+            document.getElementById('btnHeat').classList.remove('active');
+            
+            if (mode === 'bbox') {
+                document.getElementById('btnBbox').classList.add('active');
+                canvas.style.display = 'block';
+                heatmapDom.style.display = 'none';
+            } else {
+                document.getElementById('btnHeat').classList.add('active');
+                canvas.style.display = 'none';
+                heatmapDom.style.display = 'block';
+                heatmapInstance._renderer.updateDimensions();
+            }
+        }
+    </script>
+</body>
+</html>
